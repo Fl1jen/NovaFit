@@ -54,6 +54,10 @@
       shopExtra: {},       // добавлено в покупки вручную (из рецептов): {id: граммы}
       barcodes: {},        // штрихкод → id продукта (работает без интернета)
       lastTz: null, lastOffset: null, tzNotice: null,
+      // внешность: фото (сами снимки — в IndexedDB), разборы нейросети, уход, план 12 недель
+      looks: { photos: [], reviews: [], face: null, daily: {}, plan: {}, planStart: null },
+      wardrobe: [],        // гардероб: [{id, cat, name, color, formal, warm}]
+      style: { weather: null, weatherDate: null, occasion: 'day', lookSeed: 0, lookDate: null, aiLook: null, useMine: false },
     };
   }
 
@@ -70,6 +74,8 @@
         const obj = JSON.parse(raw);
         const st = Object.assign(defaults(), obj);
         st.reminders = Object.assign(defaults().reminders, obj.reminders || {});
+        st.looks = Object.assign(defaults().looks, obj.looks || {});
+        st.style = Object.assign(defaults().style, obj.style || {});
         // разделы прежних версий
         if (st.tab === 'sleep') st.tab = 'today';
         if (st.tab === 'profile') st.tab = 'progress';
@@ -82,7 +88,7 @@
     return d;
   }
   let S = load();
-  function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* ignore */ } }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); return true; } catch (e) { return false; } }
 
   const ui = {
     sheet: null, prevTab: 'today',
@@ -91,6 +97,8 @@
     extraSearch: '', extraPick: null, calcSel: [], calcMeal: 'l', calcStock: true,
     reportWeek: 0, errors: [], profileDraft: null, importOpen: false, confirmReset: false, sleepQ: null,
     justEaten: null, justSwapped: null, scan: null,
+    progSeg: 'body', photoPose: 'front', cmpPos: 50, shot: null, confirmDel: null,
+    aiBusy: null, aiError: null, outfit: null, wardDraft: null,
   };
 
   // ───────────────── утилиты ─────────────────
@@ -308,6 +316,14 @@
     data: '<ellipse cx="12" cy="6" rx="7.5" ry="3"/><path d="M4.5 6v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V6M4.5 12v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6"/>',
     ruler: '<rect x="2.5" y="8" width="19" height="8" rx="2"/><path d="M6.5 8v3M10 8v4M13.5 8v3M17 8v4"/>',
     trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/>',
+    camera: '<path d="M4 8.5h3.2l1.6-2.3h6.4l1.6 2.3H20v10.5H4Z"/><circle cx="12" cy="13.5" r="3.4"/>',
+    image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-4 4 3 3-2.2 4 3"/>',
+    spark: '<path d="M11 3.5l1.7 4.6 4.6 1.7-4.6 1.7L11 16.1l-1.7-4.6-4.6-1.7 4.6-1.7Z"/><path d="M18 14.5l.8 2.1 2.1.8-2.1.8-.8 2.1-.8-2.1-2.1-.8 2.1-.8Z"/>',
+    shirt: '<path d="M8.5 4L4 7l2 4 2-1.2V20h8V9.8l2 1.2 2-4-4.5-3c-.6 1.6-2 2.6-3.5 2.6S9.1 5.6 8.5 4Z"/>',
+    scissors: '<circle cx="6.5" cy="7" r="2.5"/><circle cx="6.5" cy="17" r="2.5"/><path d="M8.6 8.4L20 17.5M8.6 15.6L20 6.5"/>',
+    flip: '<path d="M4.5 10a7.5 7.5 0 0 1 13.6-3.4L19.5 8"/><path d="M19.5 4v4h-4"/><path d="M19.5 14a7.5 7.5 0 0 1-13.6 3.4L4.5 16"/><path d="M4.5 20v-4h4"/>',
+    layers: '<path d="M12 4l8.5 4.5L12 13 3.5 8.5Z"/><path d="M3.5 12.5L12 17l8.5-4.5"/><path d="M3.5 16.5L12 21l8.5-4.5"/>',
+    key: '<circle cx="8" cy="15" r="4"/><path d="M10.8 12.2L19 4M15.5 7.5l2.5 2.5M13.5 9.5l2 2"/>',
   };
   function icon(name, cls) { return '<svg class="ico' + (cls ? ' ' + cls : '') + '" viewBox="0 0 24 24" aria-hidden="true">' + (ICONS[name] || '') + '</svg>'; }
 
@@ -416,6 +432,7 @@
       '<div class="sheet-head"><h2 class="sheet-title">' + esc(out.title) + '</h2><button class="icon-btn round" data-act="sheet-close" aria-label="Закрыть">' + icon('close') + '</button></div>' +
       '<div class="sheet-body">' + out.body + '</div></div>';
     openIds.forEach((id) => { const d = document.getElementById(id); if (d) d.open = true; });
+    hydratePhotos(el);
     el.hidden = false;
     document.body.classList.add('sheet-open');
     const body = el.querySelector('.sheet-body');
@@ -492,9 +509,10 @@
     if (train) items.push({ t: NF.toMin(S.train.time), kind: 'train' });
     extrasFor(date).forEach((x, k) => items.push({ t: NF.toMin(x.t || '12:00'), kind: 'extra', x: x, k: k }));
     items.push({ t: NF.toMin(S.sleep.bed), kind: 'bed' });
+    if (S.wardrobe.length >= 3) items.push({ t: wake, kind: 'look' });
     // всё, что раньше подъёма, — это уже после полуночи
     items.forEach((it) => { if (it.kind !== 'wake' && it.t < wake) it.t += 1440; });
-    const ord = { wake: 0, meal: 1, extra: 2, train: 3, bed: 4 };
+    const ord = { wake: 0, look: 0.5, meal: 1, extra: 2, train: 3, bed: 4 };
     items.sort((a, b) => a.t - b.t || ord[a.kind] - ord[b.kind]);
     const now = new Date();
     let nm = now.getHours() * 60 + now.getMinutes();
@@ -550,6 +568,13 @@
           '<span class="tl-title">' + esc(f.name) + '</span>' +
           '<span class="tl-sub">' + qtyLabel(f, it.x.g) + ' · <b class="kcal">' + r0(f.kcal * it.x.g / 100) + '</b> ккал</span></div>' +
           '<button class="tick del" data-act="extra-del" data-i="' + it.k + '" aria-label="Удалить">' + icon('close') + '</button></div></li>';
+      } else if (it.kind === 'look') {
+        const L = currentLook();
+        const names = L.items.map((id) => { const w = wardItem(id); return w ? w.name : ''; }).filter(Boolean);
+        if (!names.length) return;
+        html += '<li class="tl-item k-look"' + st() + '><span class="tl-time"></span><span class="tl-node">' + icon('shirt') + '</span>' +
+          '<div class="tl-card"><button class="tl-main" data-act="go-style"><span class="tl-label">Образ дня</span>' +
+          '<span class="tl-title">' + esc(names.join(', ')) + '</span><span class="tl-sub">' + esc(L.title) + ' · ' + esc(weatherLabel(styleWeather()).toLowerCase()) + '</span></button></div></li>';
       } else if (it.kind === 'bed') {
         html += '<li class="tl-item k-bed"' + st() + '>' + time + '<span class="tl-node">' + icon('moon') + '</span>' +
           '<div class="tl-card"><div class="tl-main static"><span class="tl-label">Отбой</span>' +
@@ -695,7 +720,7 @@
     body: '<div class="tiles">' +
       '<button class="tile" data-act="open-sheet" data-sheet="eat">' + icon('meal') + '<span>Съел что-то</span><small>вне плана</small></button>' +
       '<button class="tile" data-act="open-sheet" data-sheet="stock-add">' + icon('fridge') + '<span>Купил продукты</span><small>в холодильник</small></button>' +
-      '<button class="tile" data-act="scan-open" data-mode="stock">' + icon('barcode') + '<span>Штрихкод</span><small>в холодильник</small></button>' +
+      '<button class="tile" data-act="open-sheet" data-sheet="newphoto">' + icon('camera') + '<span>Фото</span><small>прогресс внешности</small></button>' +
       '<button class="tile" data-act="open-sheet" data-sheet="weight">' + icon('scale') + '<span>Вес</span><small>утром натощак</small></button>' +
       '<button class="tile" data-act="open-sheet" data-sheet="sleep">' + icon('moon') + '<span>Сон</span><small>как спал</small></button>' +
       '<button class="tile" data-act="open-sheet" data-sheet="measure">' + icon('ruler') + '<span>Замеры</span><small>раз в 2 недели</small></button>' +
@@ -1177,6 +1202,9 @@
     const prog = Math.max(0, Math.min(1, (lastW - start) / Math.max(0.1, S.profile.target - start)));
     const gained = lastW - start;
     let html = screenHead('Прогресс');
+    html += seg('seg-prog', [['body', 'Тело'], ['looks', 'Внешность'], ['style', 'Стиль']], ui.progSeg, 'pseg');
+    if (ui.progSeg === 'looks') return html + renderLooks();
+    if (ui.progSeg === 'style') return html + renderStyle();
 
     // цель
     html += '<section class="goal-card"><div class="goal-nums"><div><span class="goal-big num">' + fmtKg(lastW) + '</span><span class="goal-unit">кг</span></div>' +
@@ -1254,16 +1282,707 @@
     const last = ms[ms.length - 1];
     return {
       title: 'Замеры тела',
-      body: '<div class="grid2">' + NF.MEASURES.map((m) => '<label>' + m.label + ', см<input id="ms-' + m.k + '" class="input" type="number" inputmode="decimal" step="0.1" min="10" max="250" placeholder="' + (last && last[m.k] != null ? String(last[m.k]) : '') + '"></label>').join('') + '</div>' +
+      body: '<div class="grid2">' + NF.MEASURES.map((m) => '<label>' + m.label + ', см<input id="ms-' + m.k + '" class="input" type="number" inputmode="decimal" step="0.1" min="10" max="250" placeholder="' + (last && last[m.k] != null ? String(last[m.k]) : '') + '"></label>').join('') +
+        '<label>Жир, % <span class="muted">если знаешь</span><input id="ms-fat" class="input" type="number" inputmode="decimal" step="0.1" min="3" max="60" placeholder="' + (last && last.fat != null ? String(last.fat) : 'калипер') + '"></label></div>' +
         '<button class="btn primary wide" data-act="measure-save">Сохранить замеры</button>' +
         '<h4 class="sub-h">Как мерить, чтобы цифры были честными</h4><ul class="dots small">' +
         '<li>Утром, натощак, до еды и тренировки. Раз в 2 недели в один и тот же день.</li>' +
         NF.MEASURES.map((m) => '<li><b>' + m.label + ':</b> ' + esc(m.how.toLowerCase()) + '.</li>').join('') +
-        '<li>Лента горизонтально, прилегает, но не врезается в кожу.</li></ul>',
+        '<li>Лента горизонтально, прилегает, но не врезается в кожу.</li>' +
+        '<li><b>Жир, %:</b> калипер или одни и те же весы с анализом состава, утром. Нужен для FFMI во «Внешности».</li></ul>',
     };
   };
 
   SHEETS.sources = () => ({ title: 'Откуда цифры и что безопасно', body: sourcesBody() });
+
+  // ───────────────── «Прогресс» → «Внешность» ─────────────────
+  // По исследованию пользователя: честные фото по одному протоколу раз в 4 недели,
+  // измеримые показатели вместо «оценок», уход каждый день и план на 12 недель.
+  const POSE_LABEL = {};
+  NF.POSES.forEach((p) => { POSE_LABEL[p.k] = p.label; });
+  const AI_TITLE = { photo: 'Разбор фото', compare: 'Что изменилось', hair: 'Причёска по фото', outfit: 'Как сидит одежда', look: 'Образ от нейросети' };
+
+  function photosOf(pose) {
+    return S.looks.photos.filter((p) => p.pose === pose).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : (a.t || 0) - (b.t || 0)));
+  }
+  function weightOn(date) {
+    let best = null, bd = 1e9;
+    S.weights.forEach((w) => { const d = Math.abs(NF.daysBetween(w.date, date)); if (d < bd) { bd = d; best = w.kg; } });
+    return bd <= 7 ? best : null;
+  }
+  function photoCap(p) { const w = weightOn(p.date); return esc(fmtDate(p.date, { day: 'numeric', month: 'short' })) + (w ? ' · ' + fmtKg(w) + ' кг' : ''); }
+  function lookWeeks() { return S.looks.planStart ? Math.max(1, Math.floor(NF.daysBetween(S.looks.planStart, todayStr()) / 7) + 1) : 0; }
+  function lastWeight() { return S.weights.length ? S.weights[S.weights.length - 1].kg : S.profile.weight; }
+
+  /** Полные фото подгружаются из IndexedDB после отрисовки, до этого видно превью. */
+  function hydratePhotos(root) {
+    if (!root || !NF.Photos) return;
+    root.querySelectorAll('img[data-full]').forEach((img) => {
+      NF.Photos.url(img.dataset.full).then((u) => { if (u && img.isConnected) img.src = u; }).catch(() => { /* остаётся превью */ });
+    });
+  }
+
+  function renderLooks() {
+    const pose = ui.photoPose;
+    const ph = photosOf(pose);
+    let html = '<section class="photo-hero">' + seg('seg-pose', NF.POSES.map((p) => [p.k, p.label]), pose, 'pose', 'small');
+    if (ph.length >= 2) {
+      const a = ph[0], b = ph[ph.length - 1];
+      html += '<div class="cmp" style="--pos:' + ui.cmpPos + '%">' +
+        '<img class="cmp-img" alt="Раньше" src="' + a.thumb + '" data-full="' + a.id + '">' +
+        '<div class="cmp-top"><img class="cmp-img" alt="Сейчас" src="' + b.thumb + '" data-full="' + b.id + '"></div>' +
+        '<span class="cmp-line" aria-hidden="true"><span></span></span>' +
+        '<span class="cmp-tag l">раньше</span><span class="cmp-tag r">сейчас</span>' +
+        '<input class="cmp-range" type="range" min="0" max="100" value="' + ui.cmpPos + '" data-bind="cmp" aria-label="Сдвинь, чтобы сравнить раньше и сейчас">' +
+        '</div><div class="cmp-caps"><span>' + photoCap(a) + '</span><span>' + photoCap(b) + '</span></div>';
+    } else if (ph.length === 1) {
+      html += '<button class="photo-one" data-act="open-sheet" data-sheet="photo" data-id="' + ph[0].id + '"><img alt="Фото" src="' + ph[0].thumb + '" data-full="' + ph[0].id + '"></button>' +
+        '<p class="muted small center">' + photoCap(ph[0]) + '. Через 4 недели сделай второе — появится сравнение.</p>';
+    } else {
+      html += '<div class="photo-empty">' + icon('camera') + '<p><b>Фото «' + esc(POSE_LABEL[pose].toLowerCase()) + '» пока нет</b></p>' +
+        '<p class="muted small">Сделай первое по правилам — через 4 недели будет видно, что изменилось. Фото хранятся только на этом телефоне.</p></div>';
+    }
+    html += '<div class="row-btns"><button class="btn primary" data-act="open-sheet" data-sheet="newphoto">' + icon('camera') + 'Новое фото</button>' +
+      '<button class="btn soft" data-act="open-sheet" data-sheet="ai" data-kind="' + (ph.length >= 2 ? 'compare' : 'photo') + '"' + (ph.length ? '' : ' disabled') + '>' + icon('spark') + 'Разбор</button></div>';
+    if (ph.length > 1) {
+      html += '<div class="thumbs">' + ph.slice().reverse().map((p) => '<button class="thumb" data-act="open-sheet" data-sheet="photo" data-id="' + p.id + '"><img alt="" src="' + p.thumb + '"><span>' + esc(fmtDate(p.date, { day: 'numeric', month: 'short' })) + '</span></button>').join('') + '</div>';
+    }
+    html += '</section>';
+
+    const rv = S.looks.reviews.filter((r) => r.kind === 'photo' || r.kind === 'compare').slice(-1)[0];
+    if (rv) html += section('Разбор нейросети', reviewTeaser(rv), S.looks.reviews.length > 1 ? '<button class="link small" data-act="open-sheet" data-sheet="reviews">Все</button>' : '');
+    html += section('Показатели', looksMetrics());
+    html += section('Уход сегодня', dailyCare());
+    html += section('План на 12 недель', planPanel());
+    html += section('Полезно знать', list([
+      row({ title: 'Как фотографироваться', sub: 'чтобы фото можно было честно сравнивать', lead: icon('camera'), act: 'open-sheet', data: { sheet: 'photo-rules' } }),
+      row({ title: 'Что реально меняет внешность', sub: 'коротко из исследований', lead: icon('book'), act: 'open-sheet', data: { sheet: 'look-facts' } }),
+      row({ title: 'Здоровое отношение к себе', sub: 'когда стоит поговорить со специалистом', lead: icon('leaf'), act: 'open-sheet', data: { sheet: 'mind' } }),
+    ]));
+    return html;
+  }
+
+  function reviewTeaser(rv) {
+    const o = rv.out || {};
+    const text = o.usable === false ? (o.retake_tips || 'Фото не получилось разобрать.') : (o.summary || o.verdict || '');
+    return list([row({
+      title: esc(AI_TITLE[rv.kind]) + ' · ' + esc(fmtDate(rv.date, { day: 'numeric', month: 'short' })),
+      sub: esc(text.length > 140 ? text.slice(0, 138) + '…' : text), lead: icon('spark'), act: 'open-sheet', data: { sheet: 'review', id: rv.id },
+    })]);
+  }
+
+  function looksMetrics() {
+    const m = NF.appearanceMetrics(S.profile, S.measures, lastWeight());
+    const weeks = lookWeeks() || Math.max(1, Math.floor(NF.daysBetween(S.weights[0] ? S.weights[0].date : todayStr(), todayStr()) / 7) + 1);
+    const exp = NF.muscleExpectation(S.profile.sex, weeks);
+    const n = (x) => String(x).replace('.', ',');
+    const cell = (k, v, sub, cls) => '<div class="stat ' + (cls || '') + '"><span class="stat-k">' + k + '</span><b class="num">' + v + '</b><span class="small muted">' + sub + '</span></div>';
+    let html = '<div class="panel"><div class="stats">' +
+      cell('Талия / рост', m.whr != null ? n(m.whr) : '—', m.whr != null ? 'норма меньше 0,5' : 'нужен замер талии', m.whr == null ? '' : m.whr < 0.5 ? 'good' : 'warn') +
+      cell('ИМТ', n(m.bmi), 'ориентир 18,5–25', m.bmi >= 18.5 && m.bmi <= 25 ? 'good' : 'warn') +
+      cell('FFMI', m.ffmi != null ? n(m.ffmi) : '—', m.ffmi != null ? 'жир ' + n(m.fat) + ' %' : 'нужен % жира', m.ffmi != null ? 'good' : '') +
+      '</div>';
+    if (m.shoulders) {
+      html += '<p class="small">Плечи / талия: <b class="num">' + n(m.shoulders.ratio) + '</b>' +
+        (m.shoulders.delta ? ' (' + (m.shoulders.delta > 0 ? '+' : '−') + n(Math.abs(m.shoulders.delta)) + ' с первого замера)' : '') +
+        '. Чем шире плечи относительно талии, тем сильнее выглядит фигура.</p>';
+    }
+    html += '<p class="note n-info">Неделя ' + weeks + '. ' + esc(exp.text) + (exp.range ? ' Реалистично к этому сроку: ' + exp.range + '.' : '') + '</p>';
+    if (m.ffmi == null) html += '<p class="hint">FFMI — индекс сухой массы. У тренированных мужчин без стероидов он доходит примерно до 25, у женщин порог ниже на 4–5. Для расчёта впиши процент жира в замерах (калипер или весы с анализом состава, утром).</p>';
+    html += '<button class="btn soft wide" data-act="open-sheet" data-sheet="measure">' + icon('ruler') + 'Замеры и % жира</button>';
+    return html + '</div>';
+  }
+
+  /** Сколько пунктов ухода выполнено за день (сон и движение отмечаются сами). */
+  function careState(date) {
+    const d = S.looks.daily[date] || {};
+    const sl = sleepEntry(date);
+    const auto = {};
+    if (sl && NF.sleepMinutes(sl.bed, sl.wake) >= 420) auto.sleep = 'по журналу сна';
+    if (S.workouts.some((w) => w.date === date)) auto.move = 'тренировка записана';
+    const on = {};
+    NF.LOOK_DAILY.forEach((it) => { on[it.k] = !!d[it.k] || !!auto[it.k]; });
+    return { on: on, auto: auto, n: Object.keys(on).filter((k) => on[k]).length };
+  }
+  function careStreak() {
+    let n = 0;
+    for (let i = 0; i < 120; i++) {
+      const st = careState(addDays(todayStr(), -i));
+      if (st.n >= 4) n++;
+      else if (i > 0) break; // сегодняшний день ещё идёт
+    }
+    return n;
+  }
+  function dailyCare() {
+    const st = careState(todayStr());
+    const rows = NF.LOOK_DAILY.map((it) => '<label class="check-row row care' + (st.on[it.k] ? ' on' : '') + '"><input type="checkbox" data-bind="look-daily" data-k="' + it.k + '"' + (st.on[it.k] ? ' checked' : '') + (st.auto[it.k] ? ' disabled' : '') + '>' +
+      '<span class="row-main"><span class="row-title">' + it.label + '</span>' + (st.auto[it.k] ? '<span class="row-sub">' + st.auto[it.k] + '</span>' : '') + '</span></label>');
+    const streak = careStreak();
+    return list(rows, 'care-list') + '<p class="hint">' + (streak >= 2 ? '<b>' + streak + ' ' + plural(streak, 'день', 'дня', 'дней') + ' подряд</b> хотя бы 4 из 6. ' : 'Засчитывается день, когда отмечено хотя бы 4 из 6. ') +
+      'Кожа быстрее всего отвечает на сон, SPF и овощи — заметно уже через 6 недель.</p>';
+  }
+
+  function planPanel() {
+    if (!S.looks.planStart) {
+      return '<div class="panel"><p>За 12 недель реально заметно изменить кожу, осанку и ухоженность, а к концу срока — увидеть первые мышцы.</p>' +
+        '<button class="btn primary wide" data-act="plan-start">Начать с сегодняшнего дня</button></div>';
+    }
+    const wk = lookWeeks();
+    const done = S.looks.plan || {};
+    const next = NF.LOOK_PLAN.find((m) => !done[m.k]);
+    const rows = NF.LOOK_PLAN.map((m) => {
+      const on = !!done[m.k];
+      const cur = next && next.k === m.k && wk >= m.week - 1;
+      return '<label class="check-row row' + (on ? ' on' : '') + (cur ? ' cur' : '') + '"><input type="checkbox" data-bind="look-plan" data-k="' + m.k + '"' + (on ? ' checked' : '') + '>' +
+        '<span class="row-main"><span class="row-title">' + m.title + '</span><span class="row-sub">неделя ' + m.week + ' · ' + esc(m.text) + '</span></span></label>';
+    });
+    return '<p class="plan-week">Неделя <b class="num">' + Math.min(wk, 12) + '</b> из 12' + (wk > 12 ? ' · план пройден — можно начать новый круг' : '') + '</p>' + list(rows) +
+      (wk > 12 ? '<button class="link" data-act="plan-start">Начать заново</button>' : '');
+  }
+
+  // ── фото: шторки ──
+  SHEETS.newphoto = () => {
+    const pose = NF.POSES.find((p) => p.k === ui.photoPose);
+    return {
+      title: 'Новое фото',
+      body: seg('seg-pose2', NF.POSES.map((p) => [p.k, p.label]), ui.photoPose, 'pose') +
+        '<p class="muted small">' + esc(pose.hint) + '. Снимай всегда одинаково — тогда сравнение честное.</p>' +
+        '<button class="btn primary wide" data-act="shoot-open">' + icon('camera') + 'Снять с таймером</button>' +
+        '<label class="btn soft wide file-btn">' + icon('image') + 'Выбрать из галереи<input type="file" accept="image/*" id="ph-file" data-bind="ph-file"></label>' +
+        '<label>Дата снимка<input id="ph-date" class="input" type="date" value="' + todayStr() + '" max="' + todayStr() + '"></label>' +
+        '<h4 class="sub-h">Как снимать</h4><ul class="dots small">' + NF.PHOTO_RULES.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>',
+    };
+  };
+
+  SHEETS.photo = (p) => {
+    const ph = S.looks.photos.find((x) => x.id === p.id);
+    if (!ph) return null;
+    const w = weightOn(ph.date);
+    return {
+      title: POSE_LABEL[ph.pose] + ' · ' + fmtDate(ph.date, { day: 'numeric', month: 'long' }),
+      body: '<img class="photo-full" alt="Фото" src="' + ph.thumb + '" data-full="' + ph.id + '">' +
+        (w ? '<p class="muted small">Вес в эти дни: ' + fmtKg(w) + ' кг</p>' : '') +
+        '<button class="btn soft wide" data-act="ai-from" data-id="' + ph.id + '">' + icon('spark') + 'Разобрать нейросетью</button>' +
+        (ui.confirmDel === ph.id
+          ? '<div class="note n-danger"><span>Удалить фото? Вернуть не получится.</span><div class="row-btns"><button class="btn small danger" data-act="photo-del-yes" data-id="' + ph.id + '">Удалить</button><button class="btn small ghost" data-act="photo-del-no">Отмена</button></div></div>'
+          : '<button class="link danger-text" data-act="photo-del" data-id="' + ph.id + '">Удалить фото</button>'),
+    };
+  };
+
+  SHEETS['photo-rules'] = () => ({
+    title: 'Как фотографироваться',
+    body: '<ul class="dots">' + NF.PHOTO_RULES.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>' +
+      '<p class="hint">Зеркало и селфи искажают восприятие, поэтому сравнивай фото, снятые одинаково, и смотри на цифры: вес, талию, плечи.</p>',
+  });
+  SHEETS['look-facts'] = () => ({
+    title: 'Что реально меняет внешность',
+    body: '<ul class="dots">' + NF.LOOK_FACTS.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>' +
+      '<h4 class="sub-h">Порядок по пользе</h4><ol class="steps-list">' +
+      ['Набор мышц верха тела и нормальный процент жира — 3–6 месяцев.', 'Уход за кожей: SPF утром, умывание и крем вечером, сон 7–9 ч.', 'Ухоженность: стрижка под форму лица, брови, борода — видно сразу.', 'Одежда по размеру — видно сразу.', 'Акне, облысение, зубы — к врачу, лечение работает лучше на ранней стадии.'].map((x) => '<li>' + x + '</li>').join('') + '</ol>' +
+      '<p class="hint">Добавки «для красоты» (бета-каротин, биотин) почти не работают. Процедуры — только по показаниям и после того, как сделано бесплатное.</p>',
+  });
+  SHEETS.mind = () => ({
+    title: 'Здоровое отношение к себе',
+    body: '<p>Работа над внешностью полезна, пока не становится навязчивой. Дисморфофобия — когда человек часами думает о «дефекте», который другие не видят или считают мелким. Она встречается примерно у 2 % людей.</p>' +
+      '<h4 class="sub-h">Стоит поговорить с психотерапевтом, если</h4><ul class="dots">' + NF.MIND_SIGNS.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
+      '<p class="hint">Её лечат когнитивно-поведенческой терапией. Косметические процедуры не помогают. Фото в соцсетях часто обработаны фильтрами и сняты в выгодном свете — это не честное мерило.</p>',
+  });
+
+  // ── камера с таймером и контуром прошлого фото ──
+  function openShooter(mode) {
+    ensureAudio();
+    ui.shot = { mode: mode || 'progress', facing: 'user', timer: 10, ghost: true, stream: null, canvas: null, tick: null };
+    let el = document.getElementById('shooter');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'shooter'; el.className = 'shooter';
+      el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', 'Камера');
+      document.body.appendChild(el);
+    }
+    paintShooter();
+    el.hidden = false;
+    requestAnimationFrame(() => el.classList.add('show'));
+    startShot();
+  }
+  function paintShooter() {
+    const el = document.getElementById('shooter'); const sh = ui.shot;
+    if (!el || !sh) return;
+    const prev = sh.mode === 'progress' ? photosOf(ui.photoPose).slice(-1)[0] : null;
+    const title = sh.mode === 'outfit' ? 'Образ в полный рост' : POSE_LABEL[ui.photoPose];
+    el.innerHTML = '<div class="shoot-top"><h2 class="sheet-title">' + esc(title) + '</h2><button class="icon-btn round" data-act="shoot-close" aria-label="Закрыть">' + icon('close') + '</button></div>' +
+      '<div class="shoot-view' + (sh.facing === 'user' ? ' mirror' : '') + '" id="shoot-view"><video id="shoot-video" playsinline muted></video>' +
+      (prev ? '<img class="shoot-ghost" alt="" src="' + prev.thumb + '" data-full="' + prev.id + '"' + (sh.ghost ? '' : ' hidden') + '>' : '') +
+      '<span class="shoot-guide" aria-hidden="true"></span><span class="shoot-count" id="shoot-count" hidden></span>' +
+      '<p class="shoot-msg" id="shoot-msg">Включаю камеру…</p></div>' +
+      '<div class="shoot-ctrl" id="shoot-ctrl">' +
+      seg('seg-timer', [[0, 'Сразу'], [3, '3 с'], [10, '10 с']], sh.timer, 'shoot-timer', 'small') +
+      '<div class="shoot-row"><button class="icon-btn round" data-act="shoot-flip" aria-label="Другая камера">' + icon('flip') + '</button>' +
+      '<button class="shutter" data-act="shoot-snap" aria-label="Снять"></button>' +
+      (prev ? '<button class="icon-btn round' + (sh.ghost ? ' on' : '') + '" data-act="shoot-ghost" aria-label="Контур прошлого фото" aria-pressed="' + sh.ghost + '">' + icon('layers') + '</button>' : '<span class="icon-spacer"></span>') +
+      '</div><p class="muted small center">' + (prev ? 'Совмести себя с контуром прошлого фото. ' : '') + 'Поставь телефон в 1,5–2 м на уровне груди.</p></div>' +
+      '<div class="shoot-review" id="shoot-review" hidden><img id="shoot-img" alt="Снимок"><div class="row-btns"><button class="btn ghost" data-act="shoot-retake">Переснять</button><button class="btn primary" data-act="shoot-save">Сохранить</button></div></div>';
+    hydratePhotos(el);
+    placeThumbs();
+  }
+  async function startShot() {
+    stopShot();
+    const v = document.getElementById('shoot-video'); const msg = document.getElementById('shoot-msg');
+    if (!v) return;
+    if (window.__NF_EMBED || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      msg.textContent = 'Камера здесь недоступна — выбери фото из галереи.'; return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: ui.shot.facing }, width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
+      if (!ui.shot) { stream.getTracks().forEach((t) => t.stop()); return; }
+      ui.shot.stream = stream;
+      v.srcObject = stream;
+      try { await v.play(); } catch (e) { /* без звука играет и так */ }
+      msg.textContent = '';
+    } catch (e) {
+      msg.textContent = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError') ? 'Нет доступа к камере. Разреши его в настройках телефона или выбери фото из галереи.' : 'Камера не включилась. Выбери фото из галереи.';
+    }
+  }
+  function stopShot() {
+    const sh = ui.shot; if (!sh) return;
+    if (sh.tick) { clearInterval(sh.tick); sh.tick = null; }
+    if (sh.stream) { sh.stream.getTracks().forEach((t) => t.stop()); sh.stream = null; }
+  }
+  function closeShooter() {
+    stopShot(); ui.shot = null;
+    const el = document.getElementById('shooter');
+    if (el) { el.classList.remove('show'); setTimeout(() => { if (!ui.shot) { el.hidden = true; el.innerHTML = ''; } }, 260); }
+  }
+  function snapShot() {
+    const sh = ui.shot; const v = document.getElementById('shoot-video');
+    if (!sh || sh.tick) return;
+    if (!v || !v.videoWidth) { toast('Камера ещё не готова'); return; }
+    const cnt = document.getElementById('shoot-count');
+    const fire = () => {
+      const c = document.createElement('canvas');
+      c.width = v.videoWidth; c.height = v.videoHeight;
+      c.getContext('2d').drawImage(v, 0, 0);
+      sh.canvas = c;
+      stopShot();
+      vibrate(60);
+      const img = document.getElementById('shoot-img');
+      img.src = c.toDataURL('image/jpeg', 0.9);
+      document.getElementById('shoot-view').hidden = true;
+      document.getElementById('shoot-ctrl').hidden = true;
+      document.getElementById('shoot-review').hidden = false;
+    };
+    let n = sh.timer;
+    if (!n) { fire(); return; }
+    cnt.hidden = false; cnt.textContent = n; beep(1);
+    sh.tick = setInterval(() => {
+      n--;
+      if (n <= 0) { clearInterval(sh.tick); sh.tick = null; cnt.hidden = true; beep(2); fire(); return; }
+      cnt.textContent = n;
+      if (n <= 3) beep(1);
+    }, 1000);
+  }
+
+  async function savePhoto(src, date, pose) {
+    const id = 'ph_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    let r;
+    try { r = await NF.Photos.prepare(src); } catch (e) { toast('Не удалось открыть фото'); return null; }
+    try { await NF.Photos.put(id, r.blob); } catch (e) { toast('Не удалось сохранить фото: хранилище телефона недоступно'); return null; }
+    S.looks.photos.push({ id: id, date: date, pose: pose, thumb: r.thumb, w: r.w, h: r.h, t: Date.now() });
+    if (!S.looks.planStart) S.looks.planStart = date;
+    if (!save()) {
+      S.looks.photos = S.looks.photos.filter((x) => x.id !== id);
+      NF.Photos.del(id).catch(() => {});
+      save();
+      toast('Не хватает места. Удали старые фото и попробуй снова.');
+      return null;
+    }
+    return id;
+  }
+
+  function photoSaved(pose) {
+    const n = photosOf(pose).length;
+    toast(n >= 2 ? 'Фото сохранено. Сдвинь ползунок, чтобы сравнить с первым.' : 'Фото сохранено. Следующее — через 4 недели, в тех же условиях.', 3500);
+  }
+
+  // ── нейросеть ──
+  function aiContext(kind, extra) {
+    const p = S.profile;
+    const m = NF.appearanceMetrics(p, S.measures, lastWeight());
+    const eq = S.equip;
+    const types = NF.bodyType(p).map((t) => NF.BODY_TYPES[t].label.toLowerCase());
+    const lines = ['Данные из приложения:',
+      '- пол: ' + (p.sex === 'f' ? 'женский' : 'мужской') + ', возраст ' + p.age + (p.age < 18 ? ' (младше 18: только осанка, уход, стрижка и одежда)' : ''),
+      '- рост ' + p.height + ' см, вес ' + fmtKg(lastWeight()) + ' кг (на старте ' + fmtKg(S.startWeight || p.weight) + '), цель ' + fmtKg(p.target) + ' кг, ИМТ ' + String(m.bmi).replace('.', ','),
+      '- программа: безопасный набор мышечной массы, неделя ' + (lookWeeks() || 1) + ', тренировки ' + S.train.days.length + ' раза в неделю (' + (eq.db ? eq.db + ' ' + plural(eq.db, 'гантель', 'гантели', 'гантелей') + ' по ' + fmtKg(eq.dbKg) + ' кг' : 'без гантелей') + (eq.bar ? ', турник' : '') + ')',
+    ];
+    if (m.whr != null) lines.push('- талия/рост: ' + String(m.whr).replace('.', ','));
+    if (m.ffmi != null) lines.push('- FFMI ' + String(m.ffmi).replace('.', ',') + ' (жир ' + String(m.fat).replace('.', ',') + ' %)');
+    if (S.looks.face && kind !== 'hair') lines.push('- форма лица: ' + NF.FACE_SHAPES[S.looks.face].label.toLowerCase());
+    if (types.length && (kind === 'look' || kind === 'outfit' || kind === 'photo')) lines.push('- фигура для одежды: ' + types.join(', '));
+    return lines.join('\n') + (extra ? '\n' + extra : '');
+  }
+
+  function aiIntro() {
+    return '<p>Нейросеть Claude от Anthropic посмотрит фото и подскажет, что можно улучшить: мышцы и осанку, уход, стрижку, одежду. Она не ставит оценок внешности — только конкретные шаги и реалистичные сроки.</p>' +
+      '<ul class="dots small"><li>Нужен твой ключ API Anthropic. Один разбор фото стоит примерно 5–10 центов с твоего счёта.</li>' +
+      '<li>Ключ хранится только на этом телефоне и не попадает в «Скопировать данные».</li>' +
+      '<li>Фото уходят в нейросеть, только когда ты нажимаешь «Разобрать».</li></ul>';
+  }
+
+  SHEETS.ai = (p) => {
+    const kind = p.kind || 'photo';
+    const title = AI_TITLE[kind];
+    if (!NF.AI.available()) {
+      return { title: title, body: '<p class="note n-info">В этом превью нейросеть недоступна: здесь запрещены запросы в интернет. Она работает в установленном приложении.</p>' };
+    }
+    if (!NF.AI.hasKey()) {
+      return { title: title, body: aiIntro() + '<button class="btn primary wide" data-act="open-sheet" data-sheet="ai-key">' + icon('key') + 'Подключить нейросеть</button>' };
+    }
+    if (ui.aiBusy) {
+      return { title: title, body: '<div class="ai-wait"><span class="spinner" aria-hidden="true"></span><p><b>Нейросеть смотрит…</b></p><p class="muted small">Обычно 20–60 секунд. Шторку можно закрыть — результат откроется сам.</p></div>' };
+    }
+    let b = ui.aiError ? '<p class="note n-danger">' + esc(ui.aiError) + '</p>' : '';
+    const consent = '<p class="hint">Фото отправится в нейросеть Anthropic только для этого разбора.</p>';
+    if (kind === 'photo' || kind === 'compare') {
+      const ph = photosOf(ui.photoPose);
+      const sel = p.id ? S.looks.photos.find((x) => x.id === p.id) : ph[ph.length - 1];
+      if (!sel) return { title: title, body: b + '<p>Сначала сделай фото.</p><button class="btn primary wide" data-act="open-sheet" data-sheet="newphoto">' + icon('camera') + 'Новое фото</button>' };
+      const same = photosOf(sel.pose);
+      if (same.length >= 2 && !p.id) b += seg('seg-aikind', [['photo', 'Последнее фото'], ['compare', 'Что изменилось']], kind, 'ai-kind', 'small');
+      if (kind === 'compare' && same.length >= 2) {
+        const a = same[0], z = same[same.length - 1];
+        b += '<div class="rv-photos"><figure><img alt="" src="' + a.thumb + '"><figcaption>' + photoCap(a) + '</figcaption></figure><figure><img alt="" src="' + z.thumb + '"><figcaption>' + photoCap(z) + '</figcaption></figure></div>' +
+          '<p class="muted small">Нейросеть честно сравнит первое и последнее фото «' + esc(POSE_LABEL[sel.pose].toLowerCase()) + '».</p>' + consent +
+          '<button class="btn primary wide" data-act="ai-go" data-kind="compare" data-pose="' + sel.pose + '">' + icon('spark') + 'Сравнить</button>';
+      } else {
+        b += '<div class="rv-photos"><figure><img alt="" src="' + sel.thumb + '"><figcaption>' + photoCap(sel) + '</figcaption></figure></div>' + consent +
+          '<button class="btn primary wide" data-act="ai-go" data-kind="photo" data-id="' + sel.id + '">' + icon('spark') + 'Разобрать фото</button>';
+      }
+    } else if (kind === 'hair') {
+      const face = photosOf('face').slice(-1)[0];
+      if (!face) {
+        b += '<p>Для подбора стрижки нужно фото лица: анфас, волосы видны, дневной свет.</p>' +
+          '<button class="btn primary wide" data-act="face-shoot">' + icon('camera') + 'Снять лицо</button>' +
+          '<label class="btn soft wide file-btn">' + icon('image') + 'Выбрать из галереи<input type="file" accept="image/*" data-bind="face-file"></label>';
+      } else {
+        b += '<div class="rv-photos"><figure><img alt="" src="' + face.thumb + '"><figcaption>' + photoCap(face) + '</figcaption></figure></div>' + consent +
+          '<button class="btn primary wide" data-act="ai-go" data-kind="hair" data-id="' + face.id + '">' + icon('spark') + 'Подобрать стрижку</button>' +
+          '<button class="link" data-act="face-shoot">Снять новое фото лица</button>';
+      }
+    } else if (kind === 'outfit') {
+      const o = ui.outfit;
+      if (!o) {
+        b += '<p>Сфотографируй образ в полный рост — нейросеть проверит посадку по правилам портных: плечевой шов, длина рукавов и брюк, натяжение.</p>' +
+          '<button class="btn primary wide" data-act="outfit-shoot">' + icon('camera') + 'Снять с таймером</button>' +
+          '<label class="btn soft wide file-btn">' + icon('image') + 'Выбрать из галереи<input type="file" accept="image/*" data-bind="outfit-file"></label>';
+      } else {
+        b += '<div class="rv-photos"><figure><img alt="" src="' + o.thumb + '"></figure></div>' + consent +
+          '<button class="btn primary wide" data-act="ai-go" data-kind="outfit">' + icon('spark') + 'Проверить посадку</button>' +
+          '<button class="link" data-act="outfit-reset">Другое фото</button>';
+      }
+    } else if (kind === 'look') {
+      b += '<p>Нейросеть соберёт образ на сегодня из твоего гардероба: погода — ' + esc(weatherLabel(styleWeather()).toLowerCase()) + ', повод — ' + esc(occLabel(S.style.occasion).toLowerCase()) + (isTrainDay(todayStr()) ? ', сегодня тренировка' : '') + '.</p>' +
+        '<p class="hint">Уйдёт только список вещей и эти условия, без фото.</p>' +
+        '<button class="btn primary wide" data-act="ai-go" data-kind="look">' + icon('spark') + 'Собрать образ</button>';
+    }
+    return { title: title, body: b };
+  };
+
+  SHEETS['ai-key'] = () => {
+    const has = NF.AI.hasKey();
+    return {
+      title: 'Нейросеть',
+      body: aiIntro() +
+        '<label>Ключ API Anthropic<input id="ai-key" class="input" type="password" autocomplete="off" spellcheck="false" placeholder="' + (has ? 'ключ сохранён' : 'sk-ant-…') + '"></label>' +
+        '<div class="row-btns"><button class="btn primary" data-act="ai-key-save">Сохранить</button>' + (has ? '<button class="btn soft" data-act="ai-key-check">Проверить</button>' : '') + '</div>' +
+        (has ? '<button class="link danger-text" data-act="ai-key-del">Удалить ключ с телефона</button>' : '') +
+        '<h4 class="sub-h">Где взять ключ</h4><ol class="steps-list"><li>Зайди на console.anthropic.com и войди в аккаунт.</li><li>Пополни баланс (Billing): нескольких долларов хватит на десятки разборов.</li><li>API Keys → Create Key, скопируй ключ и вставь сюда.</li></ol>' +
+        '<p class="hint">Модель: ' + NF.AI.MODEL + '. API Anthropic работает не во всех странах — в поездке может понадобиться другая сеть.</p>',
+    };
+  };
+
+  function photoBase64(id) {
+    return NF.Photos.get(id).then((blob) => {
+      if (!blob) throw Object.assign(new Error('nophoto'), { userMsg: 'Фото не найдено на телефоне.' });
+      return NF.Photos.toBase64(blob);
+    });
+  }
+
+  async function aiGo(kind, el) {
+    if (ui.aiBusy) return;
+    const elId = el.dataset.id, elPose = el.dataset.pose;
+    ui.aiBusy = kind; ui.aiError = null;
+    renderSheet(false);
+    try {
+      const images = [], labels = [], photoIds = [];
+      let extra = '', thumb = null;
+      if (kind === 'photo' || kind === 'hair') {
+        const ph = S.looks.photos.find((x) => x.id === elId);
+        images.push({ data: await photoBase64(ph.id), type: 'image/jpeg' });
+        labels.push('Фото «' + POSE_LABEL[ph.pose].toLowerCase() + '», ' + fmtDate(ph.date, { day: 'numeric', month: 'long' }));
+        photoIds.push(ph.id);
+      } else if (kind === 'compare') {
+        const same = photosOf(elPose);
+        const a = same[0], z = same[same.length - 1];
+        for (const [ph, lbl] of [[a, 'Раньше'], [z, 'Сейчас']]) {
+          images.push({ data: await photoBase64(ph.id), type: 'image/jpeg' });
+          const w = weightOn(ph.date);
+          labels.push(lbl + ': ' + fmtDate(ph.date, { day: 'numeric', month: 'long', year: 'numeric' }) + (w ? ', вес ' + fmtKg(w) + ' кг' : ''));
+          photoIds.push(ph.id);
+        }
+        extra = '- между фото ' + NF.daysBetween(a.date, z.date) + ' дн.';
+      } else if (kind === 'outfit') {
+        images.push({ data: await NF.Photos.toBase64(ui.outfit.blob), type: 'image/jpeg' });
+        thumb = ui.outfit.thumb;
+      } else if (kind === 'look') {
+        extra = lookContext();
+      }
+      const out = await NF.AI.run(kind, { images: images, labels: labels, context: aiContext(kind, extra) });
+      const rv = { id: 'rv_' + Date.now().toString(36), date: todayStr(), kind: kind, photoIds: photoIds, thumb: thumb, out: out };
+      if (kind === 'look') {
+        S.style.aiLook = { date: todayStr(), weather: styleWeather(), occasion: S.style.occasion, out: out };
+        S.style.useMine = false;
+      } else {
+        S.looks.reviews.push(rv);
+        S.looks.reviews = S.looks.reviews.slice(-30);
+      }
+      if (kind === 'hair' && out.usable !== false && NF.FACE_SHAPES[out.face_shape]) S.looks.face = out.face_shape;
+      if (kind === 'outfit') ui.outfit = null;
+      ui.aiBusy = null;
+      save();
+      if (kind === 'look') { closeSheet(); render(); toast('Образ от нейросети готов'); }
+      else { openSheet('review', { id: rv.id }); render(); }
+    } catch (e) {
+      ui.aiBusy = null;
+      ui.aiError = (e && e.userMsg) || 'Не получилось. Попробуй ещё раз.';
+      if (ui.sheet) renderSheet(false); else toast(ui.aiError, 4500);
+    }
+  }
+
+  SHEETS.review = (p) => {
+    const rv = S.looks.reviews.find((r) => r.id === p.id);
+    if (!rv) return null;
+    const o = rv.out || {};
+    const li = (arr) => '<ul class="dots">' + (arr || []).filter(Boolean).map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>';
+    const photos = (rv.photoIds || []).map((id) => S.looks.photos.find((x) => x.id === id)).filter(Boolean);
+    let b = '';
+    if (photos.length) b += '<div class="rv-photos">' + photos.map((ph) => '<figure><img alt="" src="' + ph.thumb + '"><figcaption>' + photoCap(ph) + '</figcaption></figure>').join('') + '</div>';
+    else if (rv.thumb) b += '<div class="rv-photos"><figure><img alt="" src="' + rv.thumb + '"></figure></div>';
+    if (o.usable === false) {
+      b += '<p class="note n-warn">' + esc(o.retake_tips || 'Фото не получилось разобрать — попробуй снять заново по правилам.') + '</p>';
+      return { title: AI_TITLE[rv.kind], body: b };
+    }
+    if (rv.kind === 'photo') {
+      b += '<p class="rv-lead">' + esc(o.summary) + '</p>';
+      if (o.strengths && o.strengths.length) b += '<h4 class="sub-h">Уже хорошо</h4>' + li(o.strengths);
+      if (o.steps && o.steps.length) {
+        b += '<h4 class="sub-h">Главные шаги</h4><div class="rv-steps">' + o.steps.map((s, i) => '<div class="rv-step"><span class="rv-n">' + (i + 1) + '</span><div><p class="rv-area">' + esc(s.area) + '</p><p>' + esc(s.what) + '</p>' +
+          (s.how ? '<p class="muted small">' + esc(s.how) + '</p>' : '') + (s.when ? '<span class="tag">' + esc(s.when) + '</span>' : '') + '</div></div>').join('') + '</div>';
+      }
+      if (o.hair) b += '<h4 class="sub-h">Причёска</h4><p>' + esc(o.hair) + '</p>';
+      if (o.style) b += '<h4 class="sub-h">Одежда</h4><p>' + esc(o.style) + '</p>';
+      if (o.motivation) b += '<div class="rv-motiv">' + icon('spark') + '<p>' + esc(o.motivation) + '</p></div>';
+      if (o.doctor) b += '<p class="note n-warn">' + esc(o.doctor) + '</p>';
+    } else if (rv.kind === 'compare') {
+      b += '<p class="rv-lead">' + esc(o.summary) + '</p>';
+      if (o.changes && o.changes.length) b += '<h4 class="sub-h">Что изменилось</h4>' + li(o.changes);
+      if (o.same) b += '<p class="note n-info">' + esc(o.same) + '</p>';
+      if (o.next && o.next.length) b += '<h4 class="sub-h">Дальше</h4>' + li(o.next);
+      if (o.motivation) b += '<div class="rv-motiv">' + icon('spark') + '<p>' + esc(o.motivation) + '</p></div>';
+    } else if (rv.kind === 'hair') {
+      const F = NF.FACE_SHAPES[o.face_shape];
+      b += '<p class="rv-lead">' + (F ? 'Форма лица: <b>' + esc(F.label.toLowerCase()) + '</b>' : 'Форму лица точно не определить') + (o.hair_type ? '. Волосы: ' + esc(o.hair_type) : '') + '</p>';
+      if (o.cuts && o.cuts.length) {
+        b += '<h4 class="sub-h">Стрижки</h4>' + o.cuts.map((c) => '<div class="cut-card"><p class="rv-area">' + esc(c.name) + '</p><p class="muted small">' + esc(c.why) + '</p>' +
+          '<p class="barber">«' + esc(c.barber) + '»</p><button class="link small" data-act="copy" data-text="' + esc(c.name + ': ' + c.barber) + '">Скопировать для мастера</button></div>').join('');
+      }
+      if (o.beard) b += '<h4 class="sub-h">Борода</h4><p>' + esc(o.beard) + '</p>';
+      if (o.brows) b += '<h4 class="sub-h">Брови</h4><p>' + esc(o.brows) + '</p>';
+      if (o.avoid) b += '<p class="note n-info">Не стоит: ' + esc(o.avoid) + '</p>';
+    } else if (rv.kind === 'outfit') {
+      b += '<p class="rv-lead">' + esc(o.verdict) + '</p>';
+      if (o.good && o.good.length) b += '<h4 class="sub-h">Хорошо</h4>' + li(o.good);
+      if (o.fit && o.fit.length) b += '<h4 class="sub-h">Посадка</h4>' + li(o.fit);
+      if (o.colors) b += '<h4 class="sub-h">Цвета</h4><p>' + esc(o.colors) + '</p>';
+      if (o.fixes && o.fixes.length) b += '<h4 class="sub-h">Что исправить</h4>' + li(o.fixes);
+    }
+    b += '<p class="hint">Это подсказки нейросети, а не оценка и не диагноз. Сравнивай себя только с собой прошлым.</p>';
+    return { title: AI_TITLE[rv.kind] + ' · ' + fmtDate(rv.date, { day: 'numeric', month: 'short' }), body: b };
+  };
+
+  SHEETS.reviews = () => ({
+    title: 'Разборы нейросети',
+    body: list(S.looks.reviews.slice().reverse().map((rv) => {
+      const o = rv.out || {};
+      const text = o.usable === false ? 'фото не подошло' : (o.summary || o.verdict || (NF.FACE_SHAPES[o.face_shape] ? 'форма лица: ' + NF.FACE_SHAPES[o.face_shape].label.toLowerCase() : ''));
+      return row({ title: esc(AI_TITLE[rv.kind]) + ' · ' + esc(fmtDate(rv.date, { day: 'numeric', month: 'short' })), sub: esc(text.length > 90 ? text.slice(0, 88) + '…' : text), act: 'open-sheet', data: { sheet: 'review', id: rv.id } });
+    })) || '<p class="muted">Пока пусто.</p>',
+  });
+
+  // ───────────────── «Прогресс» → «Стиль» ─────────────────
+  function weatherLabel(k) { const w = NF.WEATHER.find((x) => x[0] === k); return w ? w[1] : ''; }
+  function occLabel(k) { const o = NF.OCCASIONS.find((x) => x[0] === k); return o ? o[1] : NF.OCCASIONS[0][1]; }
+  function styleWeather() { const s = S.style; return s.weatherDate === todayStr() && s.weather ? s.weather : NF.defaultWeather(todayStr()); }
+  function wardItem(id) { return S.wardrobe.find((x) => x.id === id); }
+  function strHash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+
+  /** Образ на сегодня: от нейросети (если собирали под эти условия) или из правил. */
+  function currentLook() {
+    const date = todayStr(); const wx = styleWeather(); const occ = S.style.occasion || 'day';
+    const ai = S.style.aiLook;
+    if (ai && !S.style.useMine && ai.date === date && ai.weather === wx && ai.occasion === occ && ai.out) {
+      const ids = (ai.out.item_ids || []).filter((id) => wardItem(id));
+      if (ids.length >= 2) return { ai: true, title: ai.out.title || 'Образ дня', items: ids, tips: [ai.out.why, ai.out.tip].filter(Boolean), buy: ai.out.buy || '', missing: [] };
+    }
+    const seed = strHash(date + occ + wx) + (S.style.lookDate === date ? S.style.lookSeed * 7919 : 0);
+    const r = NF.pickLook(S.wardrobe, { weather: wx, occasion: occ, seed: seed, train: isTrainDay(date) }, NF.bodyType(S.profile));
+    return { ai: false, title: r.style, items: r.items, tips: r.tips, missing: r.missing, buy: '' };
+  }
+
+  function lookContext() {
+    const lines = ['Гардероб (id — вещь, категория, цвет, формальность 0–2, теплота 0–2):'];
+    S.wardrobe.forEach((x) => {
+      const cat = (NF.CLOTH_CATS.find((c) => c[0] === x.cat) || [0, x.cat])[1];
+      lines.push('- ' + x.id + ' — ' + x.name + ', ' + cat.toLowerCase() + ', ' + (NF.COLORS[x.color] ? NF.COLORS[x.color].label : x.color) + ', ' + (x.formal || 0) + ', ' + (x.warm || 0));
+    });
+    const w = NF.WEATHER.find((x) => x[0] === styleWeather());
+    lines.push('Сегодня: погода — ' + w[1].toLowerCase() + ' (' + w[2] + '), повод — ' + occLabel(S.style.occasion).toLowerCase() + (isTrainDay(todayStr()) ? ', тренировка вечером' : ''));
+    return lines.join('\n');
+  }
+
+  function colorDot(c) { const C = NF.COLORS[c] || NF.COLORS.other; return '<span class="cdot" style="background:' + C.hex + '" title="' + esc(C.label) + '"></span>'; }
+
+  function renderStyle() {
+    const wx = styleWeather(); const occ = S.style.occasion || 'day';
+    let html = '<section class="look-card"><p class="eyebrow">Лук на день</p>' +
+      seg('seg-wx', NF.WEATHER.map((w) => [w[0], w[1]]), wx, 'wx', 'small') +
+      '<div class="pick scroll-row">' + NF.OCCASIONS.map((o) => '<button class="pill' + (occ === o[0] ? ' on' : '') + '" data-act="occ" data-v="' + o[0] + '" aria-pressed="' + (occ === o[0]) + '">' + o[1] + '</button>').join('') + '</div>';
+    if (S.wardrobe.length < 3) {
+      html += '<div class="look-empty"><p><b>Добавь свою одежду</b> — и здесь каждый день будет готовый образ под погоду, повод и тренировку.</p>' +
+        '<div class="row-btns"><button class="btn primary" data-act="open-sheet" data-sheet="ward-base">' + icon('shirt') + 'Базовый гардероб</button><button class="btn soft" data-act="open-sheet" data-sheet="ward-item">Своя вещь</button></div></div>';
+    } else {
+      const L = currentLook();
+      html += '<h2 class="look-title">' + esc(L.title) + (L.ai ? ' <span class="tag">нейросеть</span>' : '') + '</h2>' +
+        '<div class="look-items">' + L.items.map((id) => { const it = wardItem(id); return it ? '<span class="look-chip">' + colorDot(it.color) + esc(it.name) + '</span>' : ''; }).join('') + '</div>';
+      if (L.missing.length) html += '<p class="note n-info">Для такого дня не хватает: ' + L.missing.map((c) => (NF.CLOTH_CATS.find((x) => x[0] === c) || [0, c])[1].toLowerCase()).join(', ') + '.</p>';
+      if (L.tips.length) html += '<ul class="dots small">' + L.tips.map((t) => '<li>' + esc(t) + '</li>').join('') + '</ul>';
+      if (L.buy) html += '<p class="hint">Докупить: ' + esc(L.buy) + '</p>';
+      html += '<div class="row-btns">' + (L.ai ? '<button class="btn soft" data-act="look-mine">Мой вариант</button>' : '<button class="btn soft" data-act="look-next">Другой вариант</button>') +
+        '<button class="btn ghost" data-act="open-sheet" data-sheet="ai" data-kind="look">' + icon('spark') + 'Нейросеть</button></div>';
+    }
+    html += '</section>';
+
+    html += section('Гардероб · ' + S.wardrobe.length, wardrobeList(), '<button class="link small" data-act="open-sheet" data-sheet="ward-item">Добавить</button>', 'wardrobe');
+    html += section('Причёска', hairPanel());
+    html += section('Проверить образ', list([row({ title: 'Как сидит одежда', sub: 'фото в полный рост — нейросеть проверит посадку', lead: icon('shirt'), act: 'open-sheet', data: { sheet: 'ai', kind: 'outfit' } })]));
+    const types = NF.bodyType(S.profile);
+    html += section('Шпаргалки', list([
+      row({ title: 'Как должна сидеть одежда', sub: 'плечи, рукава, длина брюк', lead: icon('ruler'), act: 'open-sheet', data: { sheet: 'fit-rules' } }),
+      row({ title: 'Одежда под фигуру', sub: types.length ? 'твоя: ' + types.map((t) => NF.BODY_TYPES[t].label.toLowerCase()).join(', ') : 'что подчёркивать, чего избегать', lead: icon('user'), act: 'open-sheet', data: { sheet: 'body-style' } }),
+      row({ title: 'Стили', sub: 'классика, smart casual, минимализм…', lead: icon('book'), act: 'open-sheet', data: { sheet: 'styles' } }),
+      row({ title: 'Цвет и частые ошибки', lead: icon('drop'), act: 'open-sheet', data: { sheet: 'colors' } }),
+      row({ title: 'Базовый гардероб', sub: 'около 15 вещей — десятки образов', lead: icon('shirt'), act: 'open-sheet', data: { sheet: 'ward-base' } }),
+    ]));
+    return html;
+  }
+
+  function wardrobeList() {
+    if (!S.wardrobe.length) return '<p class="muted small">Пока пусто. Отметь вещи из базового гардероба или добавь свои.</p>';
+    const rows = [];
+    NF.CLOTH_CATS.forEach((c) => {
+      S.wardrobe.filter((x) => x.cat === c[0]).forEach((x) => {
+        rows.push(row({ title: esc(x.name), sub: c[1] + ' · ' + ['повседневное', 'аккуратное', 'строгое'][x.formal || 0], lead: colorDot(x.color), act: 'open-sheet', data: { sheet: 'ward-item', id: x.id }, cls: 'ward-row' }));
+      });
+    });
+    return list(rows);
+  }
+
+  function hairPanel() {
+    const sex = S.profile.sex === 'f' ? 'f' : 'm';
+    const face = S.looks.face;
+    const rv = S.looks.reviews.filter((r) => r.kind === 'hair' && r.out && r.out.usable !== false).slice(-1)[0];
+    let html = '';
+    if (face) {
+      const F = NF.FACE_SHAPES[face];
+      html += '<p class="panel-lead">Форма лица: <b>' + esc(F.label.toLowerCase()) + '</b></p>' +
+        list(F[sex].map((c, i) => row({ title: esc(c.name), sub: esc(c.why), lead: icon('scissors'), act: 'open-sheet', data: { sheet: 'cut', face: face, i: i } })));
+    } else {
+      html += '<p>Стрижку подбирают под форму лица. Определи её по фото с нейросетью или выбери сам — подскажу 3 варианта и что сказать мастеру.</p>';
+    }
+    if (rv) html += list([row({ title: 'Разбор нейросети · ' + esc(fmtDate(rv.date, { day: 'numeric', month: 'short' })), sub: (rv.out.cuts || []).map((c) => esc(c.name)).join(', '), lead: icon('spark'), act: 'open-sheet', data: { sheet: 'review', id: rv.id } })]);
+    html += '<div class="row-btns"><button class="btn soft" data-act="open-sheet" data-sheet="ai" data-kind="hair">' + icon('spark') + 'По фото</button><button class="btn ghost" data-act="open-sheet" data-sheet="face">Форма лица</button></div>';
+    return '<div class="panel">' + html + '</div>';
+  }
+
+  // ── шторки стиля ──
+  SHEETS.face = () => ({
+    title: 'Форма лица',
+    body: '<p class="muted small">Встань у зеркала, убери волосы со лба и сравни ширину лба, скул и челюсти с длиной лица.</p>' +
+      list(NF.FACE_ORDER.map((k) => row({ title: NF.FACE_SHAPES[k].label + (S.looks.face === k ? ' ✓' : ''), sub: esc(NF.FACE_SHAPES[k].how), act: 'face-set', data: { k: k }, cls: S.looks.face === k ? 'sel' : '' }))),
+  });
+  SHEETS.cut = (p) => {
+    const F = NF.FACE_SHAPES[p.face]; if (!F) return null;
+    const c = F[S.profile.sex === 'f' ? 'f' : 'm'][+p.i]; if (!c) return null;
+    return {
+      title: c.name,
+      body: '<p>' + esc(c.why) + '.</p><h4 class="sub-h">Что сказать мастеру</h4><p class="barber">«' + esc(c.barber) + '»</p>' +
+        '<button class="btn soft wide" data-act="copy" data-text="' + esc(c.name + ': ' + c.barber) + '">Скопировать</button>' +
+        '<p class="hint">Это общепринятые правила стилистов, а не наука. Хороший мастер подскажет с учётом густоты и роста волос. Брови и борода — тоже часть «ухоженного вида».</p>',
+    };
+  };
+
+  const WARD_DEFAULT = () => ({ name: '', cat: 'top', color: 'navy', formal: 0, warm: 0 });
+  SHEETS['ward-item'] = (p) => {
+    const existing = p.id ? wardItem(p.id) : null;
+    if (!ui.wardDraft || ui.wardDraft.forId !== (p.id || null)) ui.wardDraft = Object.assign(WARD_DEFAULT(), existing || {}, { forId: p.id || null });
+    const d = ui.wardDraft;
+    return {
+      title: existing ? 'Вещь' : 'Новая вещь',
+      body: '<label>Название<input id="wd-name" class="input" data-bind="wd-name" maxlength="60" placeholder="Например: серый свитер крупной вязки" value="' + esc(d.name) + '"' + (existing ? '' : ' data-autofocus') + '></label>' +
+        '<label>Категория<select id="wd-cat" class="input" data-bind="wd-cat">' + NF.CLOTH_CATS.map((c) => '<option value="' + c[0] + '"' + (d.cat === c[0] ? ' selected' : '') + '>' + c[1] + '</option>').join('') + '</select></label>' +
+        '<p class="label">Цвет</p><div class="swatches">' + Object.keys(NF.COLORS).map((k) => '<button class="swatch' + (d.color === k ? ' on' : '') + '" data-act="wd-color" data-v="' + k + '" aria-label="' + NF.COLORS[k].label + '" aria-pressed="' + (d.color === k) + '" style="--c:' + NF.COLORS[k].hex + '"></button>').join('') + '</div>' +
+        '<p class="small muted">' + esc(NF.COLORS[d.color] ? NF.COLORS[d.color].label : '') + '</p>' +
+        '<p class="label">Насколько нарядно</p>' + seg('seg-wdf', [[0, 'Повседневно'], [1, 'Аккуратно'], [2, 'Строго']], d.formal, 'wd-formal') +
+        '<p class="label">Насколько тепло</p>' + seg('seg-wdw', [[0, 'Лёгкое'], [1, 'Среднее'], [2, 'Тёплое']], d.warm, 'wd-warm') +
+        '<button class="btn primary wide" data-act="ward-save">' + (existing ? 'Сохранить' : 'Добавить в гардероб') + '</button>' +
+        (existing ? '<button class="link danger-text" data-act="ward-del" data-id="' + existing.id + '">Убрать из гардероба</button>' : ''),
+    };
+  };
+  SHEETS['ward-base'] = () => ({
+    title: 'Базовый гардероб',
+    body: '<p class="muted small">Отметь, что у тебя уже есть. Всё сочетается со всем: из этих вещей получаются десятки образов.</p>' +
+      list(NF.BASE_WARDROBE.map((x) => { const on = !!wardItem(x.id); return '<label class="check-row row' + (on ? ' on-plain' : '') + '"><input type="checkbox" data-bind="ward-base" data-id="' + x.id + '"' + (on ? ' checked' : '') + '><span class="row-lead plain">' + colorDot(x.color) + '</span><span class="row-main"><span class="row-title">' + esc(x.name) + '</span></span></label>'; })) +
+      '<p class="hint">Плюс ' + NF.BASE_EXTRAS.join(' и ').toLowerCase() + '. Список с уклоном в мужской гардероб; для женского принцип тот же: нейтральная база, точная посадка, минимум логотипов.</p>',
+  });
+  SHEETS['fit-rules'] = () => ({
+    title: 'Как должна сидеть одежда',
+    body: list(NF.FIT_RULES.map((r) => row({ title: esc(r[0]), sub: esc(r[1]) }))) +
+      '<p class="hint">Посадка важнее бренда: в исследовании мужчину в костюме по мерке за 5 секунд сочли увереннее и успешнее, чем в почти таком же готовом (Howlett, 2013). Подгонка в ателье стоит недорого.</p>',
+  });
+  SHEETS['body-style'] = () => {
+    const mine = NF.bodyType(S.profile);
+    const order = mine.concat(Object.keys(NF.BODY_TYPES).filter((k) => mine.indexOf(k) < 0));
+    return {
+      title: 'Одежда под фигуру',
+      body: order.map((k) => { const t = NF.BODY_TYPES[k]; return '<div class="panel bt' + (mine.indexOf(k) >= 0 ? ' mine' : '') + '"><p class="rv-area">' + t.label + (mine.indexOf(k) >= 0 ? ' <span class="tag">твоя</span>' : '') + '</p><p><b>Помогает:</b> ' + esc(t.good) + '</p><p class="muted small"><b>Избегать:</b> ' + esc(t.bad) + '</p></div>'; }).join('') +
+        '<p class="hint">Правила стилистов, а не наука. Тип определён по росту и весу из профиля.</p>',
+    };
+  };
+  SHEETS.styles = () => ({
+    title: 'Стили',
+    body: NF.STYLES.map((s) => '<div class="panel"><p class="rv-area">' + s.label + '</p><p>' + esc(s.idea) + '.</p><p class="small"><b>База:</b> ' + esc(s.base) + '.</p><p class="muted small">' + esc(s.when) + '.</p></div>').join(''),
+  });
+  SHEETS.colors = () => ({
+    title: 'Цвет',
+    body: '<div class="palette">' + ['navy', 'grey', 'white', 'black', 'beige', 'olive'].map((k) => '<span><i style="background:' + NF.COLORS[k].hex + '"></i>' + NF.COLORS[k].label + '</span>').join('') + '</div>' +
+      '<ul class="dots">' + NF.COLOR_RULES.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>' +
+      '<h4 class="sub-h">Частые ошибки</h4><p>' + esc(NF.STYLE_MISTAKES) + '</p>',
+  });
+
+  function copyText(text, okMsg) {
+    const done = () => toast(okMsg || 'Скопировано');
+    if (NA) { let ok = false; try { ok = NA.copy(text); } catch (e) { ok = false; } if (ok) { done(); return; } }
+    try { navigator.clipboard.writeText(text).then(done, () => toast('Не получилось скопировать')); } catch (e) { toast('Не получилось скопировать'); }
+  }
 
 
   // ───────────────── настройки ─────────────────
@@ -1285,10 +2004,11 @@
     ]));
     html += section('Приложение', list([
       row({ title: 'Напоминания', sub: R.enabled ? 'включены' : 'выключены', lead: icon('bell'), act: 'open-sheet', data: { sheet: 'reminders' }, id: 'reminders' }),
+      row({ title: 'Нейросеть', sub: !NF.AI.available() ? 'работает в установленном приложении' : NF.AI.hasKey() ? 'подключена · разбор фото, причёски, образа' : 'не подключена · разбор фото, причёски, образа', lead: icon('spark'), act: 'open-sheet', data: { sheet: 'ai-key' }, id: 'ai-row' }),
       row({ title: 'Данные', sub: 'копия, перенос, сброс', lead: icon('data'), act: 'open-sheet', data: { sheet: 'data' } }),
       row({ title: 'Откуда цифры и что безопасно', lead: icon('book'), act: 'open-sheet', data: { sheet: 'sources' } }),
     ]));
-    html += '<p class="foot muted small">NovaFit 2.0 · все данные хранятся только на этом телефоне. Приложение не заменяет врача или диетолога.</p>';
+    html += '<p class="foot muted small">NovaFit 2.1 · все данные хранятся только на этом телефоне. Приложение не заменяет врача или диетолога.</p>';
     return html;
   }
 
@@ -1973,13 +2693,14 @@
   function render() {
     const view = document.getElementById('view');
     const tab = SCREENS[S.tab] ? S.tab : 'today';
-    const screen = tab + (tab === 'food' ? ':' + ui.foodSeg : '');
+    const screen = tab + (tab === 'food' ? ':' + ui.foodSeg : tab === 'progress' ? ':' + ui.progSeg : '');
     const prevTab = lastScreen && lastScreen.split(':')[0];
     const entering = screen !== lastScreen;
     lastScreen = screen;
     const openIds = entering ? [] : Array.from(view.querySelectorAll('details[open][id]')).map((d) => d.id);
     view.innerHTML = SCREENS[tab]();
     openIds.forEach((id) => { const d = document.getElementById(id); if (d) d.open = true; });
+    hydratePhotos(view);
     document.body.classList.toggle('onboarding', !S.profile);
     if (entering && motionOK()) {
       // новый экран — блоки появляются по очереди; смена сегмента — только содержимое под ним
@@ -2022,6 +2743,9 @@
     sleep: () => { ui.sleepQ = null; },
     data: () => { ui.importOpen = false; ui.confirmReset = false; },
     profile: () => { ui.errors = []; ui.profileDraft = null; },
+    ai: () => { ui.aiError = null; },
+    photo: () => { ui.confirmDel = null; },
+    'ward-item': () => { ui.wardDraft = null; },
   };
 
   const ACTIONS = {
@@ -2265,6 +2989,8 @@
       let n = 0, bad = false;
       NF.MEASURES.forEach((m) => { const v = num('ms-' + m.k); if (!isNaN(v)) { if (v < 10 || v > 250) bad = true; rec[m.k] = Math.round(v * 10) / 10; n++; } });
       if (bad) { toast('Значения от 10 до 250 см'); return; }
+      const fat = num('ms-fat');
+      if (!isNaN(fat)) { if (fat < 3 || fat > 60) { toast('Процент жира — от 3 до 60'); return; } rec.fat = Math.round(fat * 10) / 10; n++; }
       if (!n) { toast('Впиши хотя бы талию'); return; }
       const ex = S.measures.find((m) => m.date === rec.date);
       if (ex) Object.assign(ex, rec); else S.measures.push(rec);
@@ -2273,12 +2999,114 @@
       toast('Замеры сохранены. Следующие — через 2 недели');
     },
 
+    // внешность и стиль
+    pseg(el) { ui.progSeg = el.dataset.v; render(); },
+    'go-style'() { ui.progSeg = 'style'; goTab('progress'); },
+    pose(el) { ui.photoPose = el.dataset.v; ui.cmpPos = 50; render(); },
+    'plan-start'() { S.looks.planStart = todayStr(); S.looks.plan = {}; save(); render(); toast('План на 12 недель начат. Неделя 1 — фото и замеры.'); },
+    'shoot-open'() { closeSheet(); openShooter('progress'); },
+    'face-shoot'() { ui.photoPose = 'face'; closeSheet(); openShooter('progress'); ui.shot.after = 'hair'; },
+    'outfit-shoot'() { closeSheet(); openShooter('outfit'); },
+    'outfit-reset'() { ui.outfit = null; renderSheet(false); },
+    'shoot-close'() { closeShooter(); },
+    'shoot-timer'(el) {
+      if (!ui.shot) return;
+      ui.shot.timer = +el.dataset.v;
+      el.parentNode.querySelectorAll('.seg-btn').forEach((b) => { const on = b === el; b.classList.toggle('on', on); b.setAttribute('aria-selected', on); });
+      placeThumbs();
+    },
+    'shoot-flip'() {
+      if (!ui.shot) return;
+      ui.shot.facing = ui.shot.facing === 'user' ? 'environment' : 'user';
+      const v = document.getElementById('shoot-view'); if (v) v.classList.toggle('mirror', ui.shot.facing === 'user');
+      startShot();
+    },
+    'shoot-ghost'(el) {
+      if (!ui.shot) return;
+      ui.shot.ghost = !ui.shot.ghost;
+      const g = document.querySelector('.shoot-ghost'); if (g) g.hidden = !ui.shot.ghost;
+      el.classList.toggle('on', ui.shot.ghost); el.setAttribute('aria-pressed', ui.shot.ghost);
+    },
+    'shoot-snap'() { ensureAudio(); snapShot(); },
+    'shoot-retake'() {
+      if (!ui.shot) return;
+      ui.shot.canvas = null;
+      document.getElementById('shoot-review').hidden = true;
+      document.getElementById('shoot-view').hidden = false;
+      document.getElementById('shoot-ctrl').hidden = false;
+      startShot();
+    },
+    async 'shoot-save'(el) {
+      const sh = ui.shot; if (!sh || !sh.canvas || el.disabled) return;
+      el.disabled = true;
+      if (sh.mode === 'outfit') {
+        try { const r = await NF.Photos.prepare(sh.canvas); ui.outfit = { blob: r.blob, thumb: r.thumb }; } catch (e) { toast('Не удалось обработать снимок'); el.disabled = false; return; }
+        closeShooter(); openSheet('ai', { kind: 'outfit' }); return;
+      }
+      const pose = ui.photoPose; const after = sh.after;
+      const id = await savePhoto(sh.canvas, todayStr(), pose);
+      closeShooter();
+      if (!id) return;
+      render();
+      if (after === 'hair') openSheet('ai', { kind: 'hair' }); else photoSaved(pose);
+    },
+    'photo-del'(el) { ui.confirmDel = el.dataset.id; renderSheet(false); },
+    'photo-del-no'() { ui.confirmDel = null; renderSheet(false); },
+    'photo-del-yes'(el) {
+      const id = el.dataset.id;
+      S.looks.photos = S.looks.photos.filter((x) => x.id !== id);
+      NF.Photos.del(id).catch(() => {});
+      ui.confirmDel = null; save(); closeSheet(); render(); toast('Фото удалено');
+    },
+    'ai-from'(el) { ui.aiError = null; openSheet('ai', { kind: 'photo', id: el.dataset.id }); },
+    'ai-kind'(el) { if (ui.sheet) { ui.sheet.kind = el.dataset.v; ui.aiError = null; renderSheet(false); } },
+    'ai-go'(el) { aiGo(el.dataset.kind, el); },
+    'ai-key-save'() {
+      const v = val('ai-key').trim();
+      if (!v) { toast('Вставь ключ'); return; }
+      if (!/^sk-ant-/.test(v)) { toast('Ключ Anthropic начинается с «sk-ant-». Проверь, что скопировал целиком.'); return; }
+      NF.AI.setKey(v); renderSheet(false); render(); toast('Ключ сохранён только на этом телефоне');
+    },
+    async 'ai-key-check'(el) {
+      if (el.disabled) return;
+      el.disabled = true; const t = el.textContent; el.textContent = 'Проверяю…';
+      try { await NF.AI.ping(); toast('Нейросеть на связи ✓'); } catch (e) { toast((e && e.userMsg) || 'Не получилось', 4500); }
+      el.disabled = false; el.textContent = t;
+    },
+    'ai-key-del'() { NF.AI.setKey(''); renderSheet(false); render(); toast('Ключ удалён с телефона'); },
+    copy(el) { copyText(el.dataset.text, 'Скопировано — покажи мастеру'); },
+    wx(el) { S.style.weather = el.dataset.v; S.style.weatherDate = todayStr(); save(); render(); },
+    occ(el) { S.style.occasion = el.dataset.v; save(); render(); },
+    'look-next'() {
+      const t = todayStr();
+      if (S.style.lookDate !== t) { S.style.lookDate = t; S.style.lookSeed = 0; }
+      S.style.lookSeed++; save(); render();
+    },
+    'look-mine'() { S.style.useMine = true; save(); render(); },
+    'face-set'(el) { S.looks.face = el.dataset.k; save(); closeSheet(); render(); toast('Форма лица: ' + NF.FACE_SHAPES[el.dataset.k].label.toLowerCase()); },
+    'wd-color'(el) { if (ui.wardDraft) { ui.wardDraft.color = el.dataset.v; renderSheet(false); } },
+    'wd-formal'(el) { if (ui.wardDraft) { ui.wardDraft.formal = +el.dataset.v; renderSheet(false); } },
+    'wd-warm'(el) { if (ui.wardDraft) { ui.wardDraft.warm = +el.dataset.v; renderSheet(false); } },
+    'ward-save'() {
+      const d = ui.wardDraft; if (!d) return;
+      const name = (val('wd-name') || d.name || '').trim();
+      if (!name) { toast('Напиши, что это за вещь'); return; }
+      const rec = { cat: d.cat, name: name.slice(0, 60), color: d.color, formal: d.formal, warm: d.warm };
+      const ex = d.forId ? wardItem(d.forId) : null;
+      if (ex) Object.assign(ex, rec); else S.wardrobe.push(Object.assign({ id: 'w_' + Date.now().toString(36) }, rec));
+      ui.wardDraft = null; save(); closeSheet(); render(); toast(ex ? 'Сохранено' : 'Добавлено в гардероб');
+    },
+    'ward-del'(el) { S.wardrobe = S.wardrobe.filter((x) => x.id !== el.dataset.id); ui.wardDraft = null; save(); closeSheet(); render(); toast('Убрано из гардероба'); },
+
     // напоминания и данные
     ics() { downloadICS(); },
     'alarm-settings'() { try { NA.openAlarmSettings(); } catch (e) { /* ignore */ } },
     'rem-test'() { askPermission().then(() => { notify('Проверка NovaFit', 'Так будут выглядеть напоминания', 'nf-test', true); render(); }); },
     export() {
-      const text = JSON.stringify(S);
+      // фото остаются на телефоне: их нет смысла копировать текстом
+      const copy = JSON.parse(JSON.stringify(S));
+      if (copy.looks) copy.looks.photos = [];
+      const text = JSON.stringify(copy);
       const done = () => toast('Данные скопированы');
       if (NA) { let ok = false; try { ok = NA.copy(text); } catch (e) { ok = false; } if (ok) done(); else fallbackCopy(text); return; }
       try { navigator.clipboard.writeText(text).then(done, () => { fallbackCopy(text); }); } catch (e) { fallbackCopy(text); }
@@ -2288,12 +3116,21 @@
       try {
         const obj = JSON.parse(val('import-text'));
         if (!obj || obj.v !== 1) throw new Error('bad');
-        S = Object.assign(defaults(), obj); ui.importOpen = false; save(); closeSheet(); render(); toast('Данные загружены');
+        const keepPhotos = S.looks.photos;
+        S = Object.assign(defaults(), obj);
+        S.looks = Object.assign(defaults().looks, obj.looks || {}); S.looks.photos = keepPhotos;
+        S.style = Object.assign(defaults().style, obj.style || {});
+        ui.importOpen = false; save(); closeSheet(); render(); toast('Данные загружены');
       } catch (e) { toast('Это не данные NovaFit. Скопируй их заново.'); }
     },
     reset() { ui.confirmReset = true; renderSheet(false); },
     'reset-no'() { ui.confirmReset = false; renderSheet(false); },
-    'reset-yes'() { S = defaults(); ui.confirmReset = false; closeSheet(); goTab('today'); toast('Все данные удалены'); },
+    'reset-yes'() {
+      S = defaults(); ui.confirmReset = false;
+      if (NF.Photos) NF.Photos.clear().catch(() => {});
+      NF.AI.setKey('');
+      closeSheet(); goTab('today'); toast('Все данные удалены');
+    },
   };
 
   function fallbackCopy(text) {
@@ -2318,7 +3155,7 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target && e.target.id === 'scan-code') { e.preventDefault(); ACTIONS['scan-find'](); }
-    if (e.key === 'Escape') { if (ui.scan) closeScanner(); else if (ui.sheet) closeSheet(); }
+    if (e.key === 'Escape') { if (ui.shot) closeShooter(); else if (ui.scan) closeScanner(); else if (ui.sheet) closeSheet(); }
   });
 
   document.addEventListener('click', (e) => {
@@ -2348,6 +3185,12 @@
       if (box) box.innerHTML = searchResults();
       return;
     }
+    if (el.dataset.bind === 'cmp') {
+      ui.cmpPos = +el.value;
+      const box = el.closest('.cmp'); if (box) box.style.setProperty('--pos', el.value + '%');
+      return;
+    }
+    if (el.dataset.bind === 'wd-name') { if (ui.wardDraft) ui.wardDraft.name = el.value; return; }
     if (el.dataset.bind === 'set') {
       const id = el.dataset.id, i = +el.dataset.i;
       const arr = (S.draft.sets[id] = S.draft.sets[id] || []);
@@ -2360,6 +3203,37 @@
   document.addEventListener('change', (e) => {
     const el = e.target; const b = el.dataset.bind;
     if (!b) return;
+    if (b === 'look-daily') {
+      const t = todayStr();
+      (S.looks.daily[t] = S.looks.daily[t] || {})[el.dataset.k] = el.checked;
+      Object.keys(S.looks.daily).forEach((d) => { if (d < addDays(t, -120)) delete S.looks.daily[d]; });
+      save(); render(); return;
+    }
+    if (b === 'look-plan') { S.looks.plan[el.dataset.k] = el.checked; save(); render(); return; }
+    if (b === 'ph-file' || b === 'face-file') {
+      const file = el.files && el.files[0]; if (!file) return;
+      const pose = b === 'face-file' ? 'face' : ui.photoPose;
+      const dEl = document.getElementById('ph-date');
+      const date = dEl && dEl.value && dEl.value <= todayStr() ? dEl.value : todayStr();
+      savePhoto(file, date, pose).then((id) => {
+        if (!id) return;
+        if (b === 'face-file') { ui.photoPose = 'face'; render(); renderSheet(false); }
+        else { closeSheet(); render(); photoSaved(pose); }
+      });
+      return;
+    }
+    if (b === 'outfit-file') {
+      const file = el.files && el.files[0]; if (!file) return;
+      NF.Photos.prepare(file).then((r) => { ui.outfit = { blob: r.blob, thumb: r.thumb }; renderSheet(false); }, () => toast('Не удалось открыть фото'));
+      return;
+    }
+    if (b === 'ward-base') {
+      const id = el.dataset.id;
+      if (el.checked) { const base = NF.BASE_WARDROBE.find((x) => x.id === id); if (base && !wardItem(id)) S.wardrobe.push(Object.assign({}, base)); }
+      else S.wardrobe = S.wardrobe.filter((x) => x.id !== id);
+      save(); render(); return;
+    }
+    if (b === 'wd-cat') { if (ui.wardDraft) ui.wardDraft.cat = el.value; return; }
     if (b === 'calc-stock') { ui.calcStock = el.checked; renderSheet(false); }
     else if (b === 'set') {
       // подход записан → таймер отдыха (кроме последнего подхода последнего упражнения)
@@ -2449,6 +3323,7 @@
 
   // Android: кнопка «Назад» и возврат в приложение
   window.__nfBack = () => {
+    if (ui.shot) { closeShooter(); return true; }
     if (ui.scan) { closeScanner(); return true; }
     if (ui.sheet) { closeSheet(); return true; }
     if (S.tab === 'settings') { goTab(ui.prevTab || 'today'); return true; }

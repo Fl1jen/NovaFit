@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowManager;
 import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -29,7 +30,9 @@ public class MainActivity extends Activity {
     static final String START = "https://" + HOST + "/assets/www/index.html";
     static final int REQ_NOTIF = 41;
     static final int REQ_CAM = 42;
+    static final int REQ_FILE = 43;
     private PermissionRequest pendingCam;
+    private ValueCallback<Uri[]> pendingFiles;
 
     WebView web;
     private WebViewAssetLoader loader;
@@ -86,6 +89,22 @@ public class MainActivity extends Activity {
                     }
                 });
             }
+
+            /** «Выбрать из галереи» для фото прогресса: системный выбор файла (без доступа ко всей памяти). */
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (pendingFiles != null) pendingFiles.onReceiveValue(null);
+                pendingFiles = callback;
+                Intent pick = params.createIntent();
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                try {
+                    startActivityForResult(Intent.createChooser(pick, "Фото"), REQ_FILE);
+                } catch (Exception e) {
+                    pendingFiles = null;
+                    return false;
+                }
+                return true;
+            }
         });
         web.addJavascriptInterface(new Bridge(this), "NovaAndroid");
 
@@ -141,6 +160,17 @@ public class MainActivity extends Activity {
             else pendingCam.deny();
             pendingCam = null;
         }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int code, int result, Intent data) {
+        if (code == REQ_FILE) {
+            if (pendingFiles != null) pendingFiles.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+            pendingFiles = null;
+            return;
+        }
+        super.onActivityResult(code, result, data);
     }
 
     void reportPermission() {

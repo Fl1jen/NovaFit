@@ -1,6 +1,6 @@
 // Быстрые проверки ядра: node tests/run.js
 const assert = require('assert');
-['data-foods', 'data-recipes', 'data-exercises', 'nutrition', 'planner', 'workout', 'insights', 'scanner'].forEach((f) => require('../js/' + f + '.js'));
+['data-foods', 'data-recipes', 'data-exercises', 'nutrition', 'planner', 'workout', 'insights', 'scanner', 'looks'].forEach((f) => require('../js/' + f + '.js'));
 const NF = globalThis.NF;
 let n = 0;
 function t(name, fn) { fn(); n++; console.log('✓', name); }
@@ -295,5 +295,60 @@ t('свой продукт со штрихкода не попадает в «т
   const fm2 = NF.foodMap([custom]);
   const plan = NF.planDay('2026-11-02', T, NF.mealSchedule('07:30', '23:30'), { [custom.id]: 1000, chicken_breast: 500 }, fm2, {}, 0);
   assert(!plan.meals.some((m) => m.items.some((i) => i.id === custom.id)), 'шоколадный батончик в плане');
+});
+
+// ───────── внешность и стиль ─────────
+t('FFMI по формуле из исследования (примеры из таблицы)', () => {
+  assert.equal(NF.ffmi(62, 12, 180), 16.8);
+  assert.equal(NF.ffmi(78, 20, 180), 19.3);
+  assert.equal(NF.ffmi(90, 12, 180), 24.4);
+  assert.equal(NF.ffmi(70, 70, 180), null, 'нелепый % жира');
+});
+t('показатели: талия/рост, ИМТ, плечи/талия', () => {
+  const m = NF.appearanceMetrics(p, [{ date: '2026-10-01', waist: 74, shoulders: 104 }, { date: '2026-11-01', waist: 74, shoulders: 108, fat: 12 }], 62);
+  assert.equal(m.whr, 0.41); assert.equal(m.bmi, 19.1); assert.equal(m.ffmi, 16.8);
+  assert.equal(m.shoulders.ratio, 1.46); assert.equal(m.shoulders.delta, 0.05);
+});
+t('реалистичные сроки роста мышц', () => {
+  assert.equal(NF.muscleExpectation('m', 2).range, null);
+  assert.equal(NF.muscleExpectation('m', 12).range, '1–2,5 кг мышц');
+  assert.equal(NF.muscleExpectation('f', 12).range, '0,5–1,5 кг мышц');
+  assert.equal(NF.muscleExpectation('m', 30).range, '5–9 кг мышц');
+});
+t('тип фигуры: худой → «худощавая»', () => {
+  assert.deepEqual(NF.bodyType(p), ['thin']);
+  assert.deepEqual(NF.bodyType({ sex: 'm', height: 165, weight: 80 }), ['full', 'short']);
+});
+t('лук дня: холод — слои и верхняя одежда, жара — без тёплого', () => {
+  const W = NF.BASE_WARDROBE;
+  const cat = (ids) => ids.map((id) => W.find((x) => x.id === id).cat);
+  const cold = NF.pickLook(W, { weather: 'cold', occasion: 'day', seed: 7 }, ['thin']);
+  assert(cat(cold.items).indexOf('outer') >= 0 && cat(cold.items).indexOf('layer') >= 0, JSON.stringify(cold));
+  for (let seed = 1; seed < 30; seed++) {
+    const hot = NF.pickLook(W, { weather: 'hot', occasion: 'day', seed: seed }, []);
+    assert(hot.items.every((id) => (W.find((x) => x.id === id).warm || 0) < 2 && W.find((x) => x.id === id).cat !== 'outer'), 'в жару тёплое: ' + hot.items);
+    ['top', 'bottom', 'shoes'].forEach((c) => assert(cat(hot.items).indexOf(c) >= 0, 'нет ' + c));
+  }
+});
+t('лук дня: не больше одного яркого акцента, на работу — аккуратнее', () => {
+  const W = NF.BASE_WARDROBE.concat([
+    { id: 'x_red', cat: 'top', name: 'Красная футболка', color: 'red', formal: 0, warm: 0 },
+    { id: 'x_mustard', cat: 'bottom', name: 'Горчичные брюки', color: 'mustard', formal: 1, warm: 1 },
+  ]);
+  for (let seed = 1; seed < 40; seed++) {
+    const r = NF.pickLook(W, { weather: 'cool', occasion: 'day', seed: seed }, []);
+    const accents = r.items.filter((id) => !NF.COLORS[W.find((x) => x.id === id).color].neutral).length;
+    assert(accents <= 1, 'два акцента: ' + r.items);
+    const work = NF.pickLook(W, { weather: 'warm', occasion: 'work', seed: seed }, []);
+    const top = W.find((x) => work.items.indexOf(x.id) >= 0 && x.cat === 'top');
+    assert(top.formal >= 1, 'на работу футболка: ' + top.name);
+  }
+});
+t('лук дня: пустой гардероб — подсказывает, чего не хватает', () => {
+  const r = NF.pickLook([], { weather: 'cold', occasion: 'day', seed: 1 }, []);
+  assert.deepEqual(r.items, []); assert(r.missing.indexOf('top') >= 0 && r.missing.indexOf('outer') >= 0);
+});
+t('причёски: 3 варианта на каждую форму лица для мужчин и женщин', () => {
+  NF.FACE_ORDER.forEach((k) => { assert.equal(NF.FACE_SHAPES[k].m.length, 3); assert.equal(NF.FACE_SHAPES[k].f.length, 3); });
 });
 console.log('\n' + n + ' проверок пройдено');
